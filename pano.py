@@ -517,6 +517,170 @@ def save(path, img, icc, quality):
     Image.fromarray(out).save(path, icc_profile=icc, **kw)
 
 
+# ---------------------------------------------------------------- diagnostics
+def heat(v, vmax):
+    """Scalar map -> colours (blue = 0, red = vmax and above)."""
+    v = np.asarray(v, float)
+    u = np.clip(np.atleast_1d(v) / vmax * 255, 0, 255).astype(np.uint8)
+    c = cv2.applyColorMap(u.reshape(len(u), -1), cv2.COLORMAP_TURBO)
+    return c[..., ::-1].reshape(v.shape + (3,)).copy()
+
+
+def text(img, s, x, y, size=1.0, color=(255, 255, 255)):
+    t = max(1, round(2 * size))
+    for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1), (-1, 1), (1, -1), (0, 0)):
+        c = color if dx == dy == 0 else (0, 0, 0)
+        cv2.putText(img, s, (int(x) + dx, int(y) + dy), cv2.FONT_HERSHEY_SIMPLEX, size, c, t, cv2.LINE_AA)
+
+
+def titled(img, title, vmax=None, unit=""):
+    """Add a header line and, for heat maps, a colour scale."""
+    head = np.full((70, img.shape[1], 3), 30, np.uint8)
+    text(head, title, 15, 45, 0.9)
+    if vmax:
+        w, x = 300, img.shape[1] - 480
+        head[20:50, x:x + w] = heat(np.linspace(0, vmax, w), vmax)[None]
+        text(head, "0", x - 30, 45, 0.8)
+        text(head, f">={vmax:g} {unit}", x + w + 10, 45, 0.8)
+    return np.vstack([head, img])
+
+
+def debug_images(folder, imgs_small, skips, names, R, lens, obs, warped, labels, blended, proj, scale, x0, y0):
+    """Write the diagnostic images; everything is on the uncropped canvas."""
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def write(name, img):
+        Image.fromarray(img).save(folder / name, quality=90)
+
+    H, W = blended.shape[:2]
+    n, s = len(R), min(1.0, 4000 / W)
+    size = (round(W * s), round(H * s))
+    final = np.rint(blended * 255).astype(np.uint8)
+    small = cv2.resize(final, size, interpolation=cv2.INTER_AREA)
+    dim = np.repeat((cv2.cvtColor(small, cv2.COLOR_RGB2GRAY) * 0.45).astype(np.uint8)[..., None], 3, 2)
+
+    # residual vectors j - i for every tie point
+    res = [lens.project(lens.rays(a) @ (R[j] @ R[i].T).T) - b for i, j, a, b in obs]
+
+    # 1: what the alignment looked at
+    tiles = []
+    for k in range(n):
+        t = imgs_small[k].copy()
+        f = t.shape[1] / lens.w
+        sk = cv2.resize(skips[k].astype(np.uint8), t.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+        t[sk] = (t[sk] * 0.6 + np.array([110, 30, 30])).clip(0, 255).astype(np.uint8)
+        for (i, j, a, b), r in zip(obs, res):
+            if k in (i, j):
+                for p, e in zip(a if k == i else b, np.linalg.norm(r, axis=1)):
+                    cv2.circle(t, (int(p[0] * f), int(p[1] * f)), 3, (60, 255, 60) if e < 1.5 else (255, 160, 0), -1)
+        text(t, names[k], 15, 40)
+        tiles.append(t)
+    cols = int(np.ceil(np.sqrt(n)))
+    tiles += [np.zeros_like(tiles[0])] * (-n % cols)
+    write("1_tie_points.jpg", titled(np.vstack([np.hstack(tiles[k:k + cols]) for k in range(0, len(tiles), cols)]),
+                                     "red tint: sky, ignored   green: error < 1.5 px   orange: larger error, down-weighted"))
+
+    # 2: residual vectors on the panorama
+    t = dim.copy()
+    for (i, j, a, b), r in zip(obs, res):
+        def canvas(v):
+            x, y = forward(v @ R[i], proj)
+            return np.stack([x * scale - x0, y * scale - y0], -1) * s
+        ri = lens.rays(a)
+        rj = lens.rays(b) @ (R[i] @ R[j].T).T  # where frame j sees the same point
+        p, q = canvas(ri), canvas(rj)
+        d = q - p
+        e = np.linalg.norm(r, axis=1)
+        for u, v, c in zip(p, p + d * 10, heat(e, 5).tolist()):
+            if np.abs(v - u).max() < size[0] / 4:
+                cv2.line(t, tuple(int(z) for z in u), tuple(int(z) for z in v), c, 1, cv2.LINE_AA)
+            cv2.circle(t, tuple(int(z) for z in u), 2, c, -1)
+    write("2_alignment_error.jpg", titled(t, "alignment error at the tie points, lines drawn 10x too long", 5, "px"))
+
+    # 3: how much overlapping frames disagree (computed at full resolution)
+    diff = np.zeros((H, W), np.float32)
+    over = np.zeros((H, W), np.uint8)
+    for (ia, ma, (xa, ya)), (ib, mb, (xb, yb)) in combinations(warped, 2):
+        l, u = max(xa, xb), max(ya, yb)
+        r, d = min(xa + ma.shape[1], xb + mb.shape[1]), min(ya + ma.shape[0], yb + mb.shape[0])
+        if r <= l or d <= u:
+            continue
+        A, B = np.s_[u - ya:d - ya, l - xa:r - xa], np.s_[u - yb:d - yb, l - xb:r - xb]
+        both = (ma[A] > 0) & (mb[B] > 0)
+        dd = cv2.cvtColor(cv2.absdiff(ia[A], ib[B]), cv2.COLOR_RGB2GRAY) * 255 * both
+        diff[u:d, l:r] = np.maximum(diff[u:d, l:r], dd)
+        over[u:d, l:r] |= both.astype(np.uint8)
+    ds = heat(cv2.resize(diff, size, interpolation=cv2.INTER_AREA), 25)
+    ov = cv2.resize(over, size, interpolation=cv2.INTER_NEAREST) > 0
+    write("3_overlap_difference.jpg", titled(np.where(ov[..., None], ds, dim),
+                                             "brightness difference between overlapping frames, before blending", 25, "of 255"))
+
+    # 4: seams and frame outlines
+    lab = np.zeros((H, W), np.uint8)
+    hard = np.zeros((H, W, 3), np.uint8)
+    for k, ((im, _, (x, y)), m) in enumerate(zip(warped, labels)):
+        on = m > 127
+        lab[y:y + m.shape[0], x:x + m.shape[1]][on] = k + 1
+        hard[y:y + m.shape[0], x:x + m.shape[1]][on] = np.rint(im[on] * 255).astype(np.uint8)
+    colors = [heat(0.08 + 0.84 * ((k * 0.382) % 1), 1) for k in range(n)]
+    t = small.copy()
+    ls = cv2.resize(lab, size, interpolation=cv2.INTER_NEAREST)
+    for k in range(n):
+        t[ls == k + 1] = (t[ls == k + 1] * 0.75 + colors[k] * 0.25).astype(np.uint8)
+    for k, r in enumerate(R):
+        x, y = forward(border(lens, 400) @ r, proj)
+        for u, v in np.stack([x * scale - x0, y * scale - y0], -1) * s:
+            cv2.circle(t, (int(u), int(v)), 1, colors[k].tolist(), -1)
+    edge = cv2.morphologyEx(ls, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+    t[edge] = 255
+    for k in range(n):
+        ys, xs = np.nonzero(ls == k + 1)
+        if len(xs):
+            text(t, names[k], max(5, np.median(xs) - 130), size[1] // 2 + 45 * (k % 2), 1.3)
+    write("4_seams.jpg", titled(t, "white: seams   tint and outline: source frame"))
+
+    # 5: what the blending changed compared with a hard cut along the seams
+    chg = cv2.cvtColor(cv2.absdiff(final, hard), cv2.COLOR_RGB2GRAY).astype(np.float32)
+    cs = cv2.resize(chg, size, interpolation=cv2.INTER_AREA)
+    write("5_blending_effect.jpg", titled(np.where((cs > 0.7)[..., None], heat(cs, 10), dim),
+                                          "change made by blending, compared with a hard cut", 10, "of 255"))
+
+    # 6: the worst spots of every seam at 100 %: hard cut left, blended right
+    local = cv2.blur(diff, (31, 31))
+    cw, ch = min(700, W), min(360, H)
+    pair = np.zeros((H, W), np.uint16)
+    pair[:, 1:] = np.where(lab[:, 1:] != lab[:, :-1],
+                           np.minimum(lab[:, 1:], lab[:, :-1]) * 256.0 + np.maximum(lab[:, 1:], lab[:, :-1]), 0)
+    v = np.where(lab[1:] != lab[:-1], np.minimum(lab[1:], lab[:-1]) * 256.0 + np.maximum(lab[1:], lab[:-1]), 0)
+    pair[1:] = np.maximum(pair[1:], v.astype(np.uint16))
+    for code in np.unique(pair):
+        a, b = divmod(int(code), 256)
+        ys, xs = np.nonzero(pair == code)
+        if a == 0 or len(xs) < 100:
+            continue
+        rows, left = [], local[ys, xs].copy()
+        for _ in range(4):
+            k = int(left.argmax())
+            if left[k] < 0:
+                break
+            cx, cy = int(xs[k]), int(ys[k])
+            l, u = min(max(cx - cw // 2, 0), W - cw), min(max(cy - ch // 2, 0), H - ch)
+            row = []
+            for src, what in ((hard, "hard cut"), (final, "blended")):
+                c = (255 * (src[u:u + ch, l:l + cw] / 255.0) ** 0.7).astype(np.uint8)  # brighter shadows
+                for yy in np.unique(ys[(ys >= u) & (ys < u + ch) & (abs(xs - cx) < cw // 2)])[[0, -1]]:
+                    q = xs[(ys == yy) & (abs(xs - cx) < cw // 2)]
+                    cv2.drawMarker(c, (int(q[0] - l), int(yy - u)), (255, 0, 0), cv2.MARKER_TRIANGLE_UP
+                                   if yy > cy else cv2.MARKER_TRIANGLE_DOWN, 16, 2)
+                text(c, f"{what}  (x={cx}, y={cy})", 10, 25, 0.6)
+                row.append(c)
+            rows.append(np.hstack([row[0], np.full((ch, 6, 3), 255, np.uint8), row[1]]))
+            left[(abs(xs - cx) < cw // 2) & (abs(ys - cy) < ch)] = -1
+        write(f"6_seam_{Path(names[a - 1]).stem}_{Path(names[b - 1]).stem}.jpg",
+              titled(np.vstack(rows), "worst spots along this seam, 100 %, red marks: seam"))
+    log(f"wrote diagnostics to {folder}/")
+
+
 # ---------------------------------------------------------------- main
 def initial_focal(args, meta, w, h):
     """Focal length in pixels, relative prior width, and where it came from."""
@@ -622,7 +786,7 @@ def register(imgs, args, metas, names, rng):
     for (i, j, a, _), e in zip(obs, err):
         log(f"  {names[i]} - {names[j]}: {len(e)} points, median error {np.median(e):.2f} px, "
             f"{100 * np.mean(e < 1):.0f}% below 1 px")
-    return imgs, names, R, lens, obs, err
+    return imgs, names, R, lens, obs, err, skip
 
 
 def parse(argv=None):
@@ -645,6 +809,8 @@ def parse(argv=None):
                    help="fit lens distortion; only for JPEGs the camera has not corrected (e.g. adapted lenses)")
     p.add_argument("--no-refine", action="store_true", help="skip the optical-flow refinement")
     p.add_argument("--no-photometric", action="store_true", help="skip vignetting and gain correction")
+    p.add_argument("--debug", action="store_true",
+                   help="also write diagnostic images of alignment, seams and blending to <output>_debug/")
     return p.parse_args(argv)
 
 
@@ -666,7 +832,7 @@ def main(argv=None):
     log(f"{len(imgs)} images, {imgs[0].shape[1]} x {imgs[0].shape[0]} px")
     check_settings(names, metas)
 
-    imgs, names, R, lens, obs, err = register(imgs, args, metas, names, rng)
+    imgs, names, R, lens, obs, err, skip = register(imgs, args, metas, names, rng)
     vig, gain = np.zeros(3), np.zeros((len(imgs), 3))
     if not args.no_photometric:
         vig, gain = fit_photometry(imgs, R, lens, [o[:2] for o in obs], rng)
@@ -683,11 +849,16 @@ def main(argv=None):
     log(f"canvas {W} x {H} px ({W * H / 1e6:.0f} MP, {np.degrees(W / scale):.0f} deg wide), {args.projection}")
     warped = [warp(im, r, lens, args.projection, scale, x0, y0, W, H, b, vig, g)
               for im, r, b, g in zip(imgs, R, boxes, gain)]
+    thumbs = [cv2.resize(im, (1500, round(1500 * lens.h / lens.w)), interpolation=cv2.INTER_AREA)
+              for im in imgs] if args.debug else None
     del imgs
     log("warped")
     labels = seams(warped, 0.6, W * H)
     log("seams found")
     out, mask = blend(warped, labels, W, H, args.bands)
+    if args.debug:
+        debug_images(args.output.with_name(args.output.stem + "_debug"), thumbs, skip, names, R, lens, obs,
+                     warped, labels, out, args.projection, scale, x0, y0)
     if not args.no_crop:
         a, b, c, d = inner_rect(mask)
         out = out[b:d, a:c]
